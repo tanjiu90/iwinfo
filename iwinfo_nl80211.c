@@ -3467,76 +3467,74 @@ static int nl80211_get_scanlist_wpactl(const char *ifname, struct nl80211_scanli
 	return 0;
 }
 
+static bool nl80211_if_is_up(const char *ifname)
+{
+	char path[128], flags[16];
+
+	snprintf(path, sizeof(path), "/sys/class/net/%s/flags", ifname);
+	return nl80211_readstr(path, flags, sizeof(flags)) > 0 &&
+	       (strtoul(flags, NULL, 0) & IFF_UP);
+}
+
 static int nl80211_scan_interface(const char *ifname, struct nl80211_scanlist *sl)
 {
+	bool was_up, restore = false;
+	int rv = -1, mode;
 	char *res;
-	int rv, mode;
 
-	/* WPA supplicant */
 	if (!nl80211_get_scanlist_wpactl(ifname, sl))
-	{
 		return 0;
-	}
 
-	/* station / ad-hoc / monitor scan */
-	else if (!nl80211_get_mode(ifname, &mode) &&
-	         (mode == IWINFO_OPMODE_ADHOC ||
-	          mode == IWINFO_OPMODE_MASTER ||
-	          mode == IWINFO_OPMODE_CLIENT ||
-	          mode == IWINFO_OPMODE_MONITOR) &&
-	         iwinfo_ifup(ifname))
-	{
+	/* Do not bring an administratively disabled AP up for a scan. */
+	was_up = nl80211_if_is_up(ifname);
+	if (!nl80211_get_mode(ifname, &mode) &&
+	    (mode == IWINFO_OPMODE_ADHOC ||
+	     (mode == IWINFO_OPMODE_MASTER && was_up) ||
+	     mode == IWINFO_OPMODE_CLIENT ||
+	     mode == IWINFO_OPMODE_MONITOR) &&
+	    iwinfo_ifup(ifname))
 		return nl80211_get_scanlist_nl(ifname, sl);
-	}
 
-	/* AP scan */
-	else
+	/* Do not create another temporary interface. */
+	if (!strncmp(ifname, "tmp.", 4))
 	{
-		/* Got a temp interface, don't create yet another one */
-		if (!strncmp(ifname, "tmp.", 4))
-		{
-			if (!iwinfo_ifup(ifname))
-				return -1;
+		if (!iwinfo_ifup(ifname))
+			return -1;
 
-			rv = nl80211_get_scanlist_nl(ifname, sl);
-			iwinfo_ifdown(ifname);
-			return rv;
-		}
-
-		/* Spawn a new scan interface */
-		else
-		{
-			if (!(res = nl80211_ifadd(ifname, sl->ranges.radio_mask)))
-				return -1;
-
-			iwinfo_ifmac(res);
-
-			/* if we can take the new interface up, the driver supports an
-			 * additional interface and there's no need to tear down the ap */
-			if (iwinfo_ifup(res))
-			{
-				rv = nl80211_get_scanlist_nl(res, sl);
-				iwinfo_ifdown(res);
-			}
-
-			/* driver cannot create secondary interface, take down ap
-			 * during scan */
-			else if (iwinfo_ifdown(ifname) && iwinfo_ifup(res))
-			{
-				rv = nl80211_get_scanlist_nl(res, sl);
-				iwinfo_ifdown(res);
-				iwinfo_ifup(ifname);
-				nl80211_hostapd_hup(ifname);
-			}
-			else
-				rv = -1;
-
-			nl80211_ifdel(res);
-			return rv;
-		}
+		rv = nl80211_get_scanlist_nl(ifname, sl);
+		iwinfo_ifdown(ifname);
+		return rv;
 	}
 
-	return -1;
+	res = nl80211_ifadd(ifname, sl->ranges.radio_mask);
+	if (!res)
+		return -1;
+
+	iwinfo_ifmac(res);
+	if (!iwinfo_ifup(res))
+	{
+		/* Some drivers cannot run a second interface alongside the AP. */
+		if (!was_up || !iwinfo_ifdown(ifname))
+			goto out;
+
+		restore = true;
+		if (!iwinfo_ifup(res))
+			goto out;
+	}
+
+	rv = nl80211_get_scanlist_nl(res, sl);
+	iwinfo_ifdown(res);
+
+out:
+	nl80211_ifdel(res);
+	if (restore)
+	{
+		if (!iwinfo_ifup(ifname))
+			rv = -1;
+		nl80211_hostapd_hup(ifname);
+	}
+
+	return rv;
 }
 
 static int nl80211_get_scanlist(const char *ifname, char *buf, int *len)
