@@ -2944,31 +2944,51 @@ static int nl80211_get_radio_freq_ranges_cb(struct nl_msg *msg, void *arg)
 	return NL_SKIP;
 }
 
-static void nl80211_get_radio_freq_ranges(const char *ifname,
-                                          struct nl80211_radio_ranges *rr)
+static int nl80211_check_dump(struct nl_msg *msg, void *arg)
+{
+	struct nlmsghdr *hdr = nlmsg_hdr(msg);
+	bool *interrupted = arg;
+	int status;
+
+	if (hdr->nlmsg_flags & NLM_F_DUMP_INTR)
+		*interrupted = true;
+
+	if (hdr->nlmsg_type == NLMSG_DONE && hdr->nlmsg_len >= NLMSG_LENGTH(sizeof(status)))
+	{
+		memcpy(&status, nlmsg_data(hdr), sizeof(status));
+		if (status < 0)
+			*interrupted = true;
+	}
+
+	return NL_OK;
+}
+
+static int nl80211_request_wiphy(const char *ifname,
+                                 int (*cb)(struct nl_msg *, void *), void *arg)
 {
 	struct nl80211_msg_conveyor *cv;
-	uint32_t features;
-	int flags;
-
-	if (!rr->radio_mask)
-		return;
-
-	features = nl80211_get_protocol_features(ifname);
-	flags = features & NL80211_PROTOCOL_FEATURE_SPLIT_WIPHY_DUMP ? NLM_F_DUMP : 0;
+	uint32_t features = nl80211_get_protocol_features(ifname);
+	int flags = features & NL80211_PROTOCOL_FEATURE_SPLIT_WIPHY_DUMP ? NLM_F_DUMP : 0;
+	bool interrupted = false;
+	int err;
 
 	cv = nl80211_msg(ifname, NL80211_CMD_GET_WIPHY, flags);
 	if (!cv)
-		return;
+		return -ENOMEM;
 
 	if (flags)
+	{
 		NLA_PUT_FLAG(cv->msg, NL80211_ATTR_SPLIT_WIPHY_DUMP);
+		/* The interruption flag can also be set on NLMSG_DONE. */
+		nl_cb_set(cv->cb, NL_CB_MSG_IN, NL_CB_CUSTOM, nl80211_check_dump, &interrupted);
+	}
 
-	nl80211_send(cv, nl80211_get_radio_freq_ranges_cb, rr);
-	return;
+	err = nl80211_send(cv, cb, arg);
+	return interrupted ? -EINTR : err;
 
 nla_put_failure:
 	nl80211_free(cv);
+	return -ENOMEM;
 }
 
 static bool nl80211_freq_in_ranges(const struct nl80211_radio_ranges *rr,
@@ -3551,7 +3571,11 @@ static int nl80211_get_scanlist(const char *ifname, char *buf, int *len)
 			sl.ranges.radio_mask = nl80211_get_vif_info(dev).radio_mask;
 	}
 
-	nl80211_get_radio_freq_ranges(dev, &sl.ranges);
+	/* A partial dump may omit some of the selected radios. */
+	if (sl.ranges.radio_mask &&
+	    nl80211_request_wiphy(dev, nl80211_get_radio_freq_ranges_cb, &sl.ranges))
+		sl.ranges.count = 0;
+
 	rv = nl80211_scan_interface(dev, &sl);
 	if (tmp)
 		nl80211_ifdel(tmp);
@@ -3639,22 +3663,16 @@ static int nl80211_get_freqlist_cb(struct nl_msg *msg, void *arg)
 
 static int nl80211_get_freqlist(const char *ifname, char *buf, int *len)
 {
-	struct nl80211_msg_conveyor *cv;
 	struct iwinfo_freqlist_entry *entries = (struct iwinfo_freqlist_entry *)buf;
 	struct nl80211_freqlist fl = { .entries = entries };
-	uint32_t features = nl80211_get_protocol_features(ifname);
 	size_t i, count = 0;
-	int flags;
 
 	fl.ranges.radio_mask = nl80211_get_radio_mask(ifname);
-	flags = features & NL80211_PROTOCOL_FEATURE_SPLIT_WIPHY_DUMP ? NLM_F_DUMP : 0;
-	cv = nl80211_msg(ifname, NL80211_CMD_GET_WIPHY, flags);
-	if (!cv)
-		goto out;
-
-	NLA_PUT_FLAG(cv->msg, NL80211_ATTR_SPLIT_WIPHY_DUMP);
-	if (nl80211_send(cv, nl80211_get_freqlist_cb, &fl))
-		goto out;
+	if (nl80211_request_wiphy(ifname, nl80211_get_freqlist_cb, &fl))
+	{
+		*len = 0;
+		return -1;
+	}
 
 	/* A split wiphy dump can report the radio ranges after the bands. */
 	for (i = 0; i < fl.count; i++)
@@ -3669,12 +3687,6 @@ static int nl80211_get_freqlist(const char *ifname, char *buf, int *len)
 
 	*len = count * sizeof(*entries);
 	return 0;
-
-nla_put_failure:
-	nl80211_free(cv);
-out:
-	*len = 0;
-	return -1;
 }
 
 static int nl80211_get_country_cb(struct nl_msg *msg, void *arg)
