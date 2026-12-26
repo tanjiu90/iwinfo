@@ -893,6 +893,18 @@ static bool nl80211_prefer_vif(const struct nl80211_vif_candidate *candidate,
 	return candidate->ifindex < best->ifindex;
 }
 
+static bool nl80211_is_scan_name(const char *name, int phyidx)
+{
+	if (strncmp(name, "tmp.", 4))
+		return false;
+
+	/* iwinfo uses tmp.<device>, tmp.<section> or tmp.<pid>. */
+	name += 4;
+	return *name && (!name[strspn(name, "0123456789")] ||
+	                 nl80211_is_ifname(name) ||
+	                 nl80211_phy_idx_from_uci(name, NULL) == phyidx);
+}
+
 static char * nl80211_phy2ifname(const char *ifname)
 {
 	struct nl80211_vif_candidate best = { 0 };
@@ -919,6 +931,7 @@ static char * nl80211_phy2ifname(const char *ifname)
 		while ((e = readdir(d)) != NULL)
 		{
 			struct nl80211_vif_candidate candidate = { 0 };
+			bool temp_name;
 
 			snprintf(buffer, sizeof(buffer),
 			         "/sys/class/net/%s/phy80211/index", e->d_name);
@@ -942,12 +955,16 @@ static char * nl80211_phy2ifname(const char *ifname)
 				checked_type = true;
 			}
 
-			if (radio >= 0 || checked_type)
+			temp_name = nl80211_is_scan_name(e->d_name, phyidx);
+			if (radio >= 0 || checked_type || temp_name)
 			{
 				struct nl80211_vif_info info = nl80211_get_vif_info(e->d_name);
 
-				if (!info.valid)
+				/* Do not borrow another scan's temporary station. */
+				if (!info.valid || (temp_name && info.iftype == NL80211_IFTYPE_STATION))
 					continue;
+
+				checked_type = true;
 
 				if (radio >= 0 && info.radio_mask)
 				{
@@ -1274,6 +1291,8 @@ static int nl80211_ifadd_req(const char *ifname, const char *nif,
 
 	NLA_PUT_STRING(req->msg, NL80211_ATTR_IFNAME, nif);
 	NLA_PUT_U32(req->msg, NL80211_ATTR_IFTYPE, NL80211_IFTYPE_STATION);
+	/* Let the kernel clean up if the scan process exits unexpectedly. */
+	NLA_PUT_FLAG(req->msg, NL80211_ATTR_SOCKET_OWNER);
 
 	if (radio_mask)
 		NLA_PUT_U32(req->msg, NL80211_ATTR_VIF_RADIO_MASK, radio_mask);
@@ -1302,37 +1321,6 @@ static void nl80211_ifdel(const char *ifname)
 	}
 }
 
-static bool nl80211_stale_if(const char *ifname, const char *nif)
-{
-	char path[128], flags[16];
-	int phyidx, mode;
-
-	/* A name collision alone does not identify a leftover scan VIF. */
-	if (strlen(ifname) > IFNAMSIZ - sizeof("tmp."))
-		return false;
-
-	if (nl80211_is_ifname(ifname))
-	{
-		snprintf(path, sizeof(path), "/sys/class/net/%s/phy80211/index", ifname);
-		phyidx = nl80211_readint(path);
-	}
-	else
-	{
-		phyidx = nl80211_phy_idx_from_phy(ifname);
-		if (phyidx < 0)
-			phyidx = nl80211_phy_idx_from_uci(ifname, NULL);
-	}
-
-	snprintf(path, sizeof(path), "/sys/class/net/%s/phy80211/index", nif);
-	if (phyidx < 0 || nl80211_readint(path) != phyidx)
-		return false;
-
-	snprintf(path, sizeof(path), "/sys/class/net/%s/flags", nif);
-	return nl80211_readstr(path, flags, sizeof(flags)) > 0 &&
-	       !(strtoul(flags, NULL, 0) & IFF_UP) &&
-	       !nl80211_get_mode(nif, &mode) && mode == IWINFO_OPMODE_CLIENT;
-}
-
 static char * nl80211_ifadd(const char *ifname, uint32_t radio_mask)
 {
 	char path[PATH_MAX];
@@ -1350,13 +1338,8 @@ static char * nl80211_ifadd(const char *ifname, uint32_t radio_mask)
 	{
 		if (err == -EEXIST && !retried)
 		{
-			/* Recreate a stale station with the requested radio mask.
-			 * Leave other interfaces (including active scans) alone. */
-			if (nl80211_stale_if(ifname, nif))
-				nl80211_ifdel(nif);
-			else
-				snprintf(nif, sizeof(nif), "tmp.%d", getpid());
-
+			/* Even a down station may belong to a concurrent scan. */
+			snprintf(nif, sizeof(nif), "tmp.%d", getpid());
 			retried = true;
 		}
 		else if (radio_mask && (err == -EINVAL || err == -EOPNOTSUPP ||
@@ -3495,17 +3478,6 @@ static int nl80211_scan_interface(const char *ifname, struct nl80211_scanlist *s
 	    iwinfo_ifup(ifname))
 		return nl80211_get_scanlist_nl(ifname, sl);
 
-	/* Do not create another temporary interface. */
-	if (!strncmp(ifname, "tmp.", 4))
-	{
-		if (!iwinfo_ifup(ifname))
-			return -1;
-
-		rv = nl80211_get_scanlist_nl(ifname, sl);
-		iwinfo_ifdown(ifname);
-		return rv;
-	}
-
 	res = nl80211_ifadd(ifname, sl->ranges.radio_mask);
 	if (!res)
 		return -1;
@@ -3574,9 +3546,13 @@ static int nl80211_get_scanlist(const char *ifname, char *buf, int *len)
 	    nl80211_request_wiphy(dev, nl80211_get_radio_freq_ranges_cb, &sl.ranges))
 		sl.ranges.count = 0;
 
-	rv = nl80211_scan_interface(dev, &sl);
 	if (tmp)
+	{
+		rv = iwinfo_ifup(tmp) ? nl80211_get_scanlist_nl(tmp, &sl) : -1;
 		nl80211_ifdel(tmp);
+	}
+	else
+		rv = nl80211_scan_interface(dev, &sl);
 
 	if (!rv)
 		*len = sl.len * sizeof(*sl.e);
