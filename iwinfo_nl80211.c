@@ -1283,11 +1283,10 @@ static bool nl80211_stale_if(const char *ifname, const char *nif)
 	       !nl80211_get_mode(nif, &mode) && mode == IWINFO_OPMODE_CLIENT;
 }
 
-static char * nl80211_ifadd(const char *ifname)
+static char * nl80211_ifadd(const char *ifname, uint32_t radio_mask)
 {
 	char path[PATH_MAX];
 	static char nif[IFNAMSIZ] = { 0 };
-	uint32_t radio_mask;
 	bool retried = false;
 	int err;
 	FILE *sysfs;
@@ -1295,7 +1294,6 @@ static char * nl80211_ifadd(const char *ifname)
 	if (!ifname)
 		return NULL;
 
-	radio_mask = nl80211_get_radio_mask(ifname);
 	snprintf(nif, sizeof(nif), "tmp.%s", ifname);
 
 	while ((err = nl80211_ifadd_req(ifname, nif, radio_mask)) < 0)
@@ -2903,7 +2901,6 @@ static void nl80211_get_radio_freq_ranges(const char *ifname,
 	uint32_t features;
 	int flags;
 
-	rr->radio_mask = nl80211_get_vif_radio_mask(ifname);
 	if (!rr->radio_mask)
 		return;
 
@@ -3160,32 +3157,20 @@ static int nl80211_get_scanlist_cb(struct nl_msg *msg, void *arg)
 	return NL_SKIP;
 }
 
-static int nl80211_get_scanlist_nl(const char *ifname, char *buf, int *len)
+static int nl80211_get_scanlist_nl(const char *ifname, struct nl80211_scanlist *sl)
 {
-	struct nl80211_scanlist sl = {
-		.e = (struct iwinfo_scanlist_entry *)buf,
-		.max = IWINFO_BUFSIZE / sizeof(struct iwinfo_scanlist_entry),
-	};
-
-	nl80211_get_radio_freq_ranges(ifname, &sl.ranges);
-
 	if (nl80211_request(ifname, NL80211_CMD_TRIGGER_SCAN, 0, NULL, NULL))
-		goto out;
+		return -1;
 
 	if (nl80211_wait("nl80211", "scan",
 	                 NL80211_CMD_NEW_SCAN_RESULTS, NL80211_CMD_SCAN_ABORTED))
-		goto out;
+		return -1;
 
 	if (nl80211_request(ifname, NL80211_CMD_GET_SCAN, NLM_F_DUMP,
-	                    nl80211_get_scanlist_cb, &sl))
-		goto out;
+	                    nl80211_get_scanlist_cb, sl))
+		return -1;
 
-	*len = sl.len * sizeof(struct iwinfo_scanlist_entry);
 	return 0;
-
-out:
-	*len = 0;
-	return -1;
 }
 
 static int wpasupp_ssid_decode(const char *in, char *out, int outlen)
@@ -3247,13 +3232,12 @@ static int wpasupp_ssid_decode(const char *in, char *out, int outlen)
 	return len;
 }
 
-static int nl80211_get_scanlist_wpactl(const char *ifname, char *buf, int *len)
+static int nl80211_get_scanlist_wpactl(const char *ifname, struct nl80211_scanlist *sl)
 {
-	struct nl80211_radio_ranges ranges = { 0 };
 	int sock, qmax, rssi, mhz, tries, count = -1, ready = 0;
 	char *pos, *line, *bssid, *freq, *signal, *flags, *ssid, reply[4096];
 	struct sockaddr_un local = { 0 };
-	struct iwinfo_scanlist_entry *e = (struct iwinfo_scanlist_entry *)buf;
+	struct iwinfo_scanlist_entry *e = sl->e;
 
 	sock = nl80211_wpactl_connect(ifname, &local);
 
@@ -3310,7 +3294,6 @@ static int nl80211_get_scanlist_wpactl(const char *ifname, char *buf, int *len)
 		if (reply[0] == '<')
 			continue;
 
-		nl80211_get_radio_freq_ranges(ifname, &ranges);
 		nl80211_get_quality_max(ifname, &qmax);
 
 		for (line = strtok_r(reply, "\n", &pos);
@@ -3334,10 +3317,10 @@ static int nl80211_get_scanlist_wpactl(const char *ifname, char *buf, int *len)
 				continue;
 
 			mhz = atoi(freq);
-			if (mhz > 0 && !nl80211_freq_in_ranges(&ranges, mhz))
+			if (mhz > 0 && !nl80211_freq_in_ranges(&sl->ranges, mhz))
 				continue;
 
-			if ((size_t)count >= IWINFO_BUFSIZE / sizeof(*e))
+			if (count >= sl->max)
 				break;
 
 			memset(e, 0, sizeof(*e));
@@ -3401,43 +3384,26 @@ static int nl80211_get_scanlist_wpactl(const char *ifname, char *buf, int *len)
 			e++;
 		}
 
-		*len = count * sizeof(struct iwinfo_scanlist_entry);
 		break;
 	}
 
 	close(sock);
 	unlink(local.sun_path);
 
-	return (count >= 0) ? 0 : -1;
+	if (count < 0)
+		return -1;
+
+	sl->len = count;
+	return 0;
 }
 
-static int nl80211_get_scanlist(const char *ifname, char *buf, int *len)
+static int nl80211_scan_interface(const char *ifname, struct nl80211_scanlist *sl)
 {
 	char *res;
 	int rv, mode;
 
-	*len = 0;
-
-	/* Got a radioX pseudo interface, find some interface on it or create one */
-	if (!strncmp(ifname, "radio", 5))
-	{
-		/* Reuse existing interface */
-		if ((res = nl80211_phy2ifname(ifname)) != NULL)
-		{
-			return nl80211_get_scanlist(res, buf, len);
-		}
-
-		/* Need to spawn a temporary iface for scanning */
-		else if ((res = nl80211_ifadd(ifname)) != NULL)
-		{
-			rv = nl80211_get_scanlist(res, buf, len);
-			nl80211_ifdel(res);
-			return rv;
-		}
-	}
-
 	/* WPA supplicant */
-	if (!nl80211_get_scanlist_wpactl(ifname, buf, len))
+	if (!nl80211_get_scanlist_wpactl(ifname, sl))
 	{
 		return 0;
 	}
@@ -3450,7 +3416,7 @@ static int nl80211_get_scanlist(const char *ifname, char *buf, int *len)
 	          mode == IWINFO_OPMODE_MONITOR) &&
 	         iwinfo_ifup(ifname))
 	{
-		return nl80211_get_scanlist_nl(ifname, buf, len);
+		return nl80211_get_scanlist_nl(ifname, sl);
 	}
 
 	/* AP scan */
@@ -3462,7 +3428,7 @@ static int nl80211_get_scanlist(const char *ifname, char *buf, int *len)
 			if (!iwinfo_ifup(ifname))
 				return -1;
 
-			rv = nl80211_get_scanlist_nl(ifname, buf, len);
+			rv = nl80211_get_scanlist_nl(ifname, sl);
 			iwinfo_ifdown(ifname);
 			return rv;
 		}
@@ -3470,7 +3436,7 @@ static int nl80211_get_scanlist(const char *ifname, char *buf, int *len)
 		/* Spawn a new scan interface */
 		else
 		{
-			if (!(res = nl80211_ifadd(ifname)))
+			if (!(res = nl80211_ifadd(ifname, sl->ranges.radio_mask)))
 				return -1;
 
 			iwinfo_ifmac(res);
@@ -3479,7 +3445,7 @@ static int nl80211_get_scanlist(const char *ifname, char *buf, int *len)
 			 * additional interface and there's no need to tear down the ap */
 			if (iwinfo_ifup(res))
 			{
-				rv = nl80211_get_scanlist_nl(res, buf, len);
+				rv = nl80211_get_scanlist_nl(res, sl);
 				iwinfo_ifdown(res);
 			}
 
@@ -3487,7 +3453,7 @@ static int nl80211_get_scanlist(const char *ifname, char *buf, int *len)
 			 * during scan */
 			else if (iwinfo_ifdown(ifname) && iwinfo_ifup(res))
 			{
-				rv = nl80211_get_scanlist_nl(res, buf, len);
+				rv = nl80211_get_scanlist_nl(res, sl);
 				iwinfo_ifdown(res);
 				iwinfo_ifup(ifname);
 				nl80211_hostapd_hup(ifname);
@@ -3501,6 +3467,49 @@ static int nl80211_get_scanlist(const char *ifname, char *buf, int *len)
 	}
 
 	return -1;
+}
+
+static int nl80211_get_scanlist(const char *ifname, char *buf, int *len)
+{
+	struct nl80211_scanlist sl = {
+		.e = (struct iwinfo_scanlist_entry *)buf,
+		.max = IWINFO_BUFSIZE / sizeof(struct iwinfo_scanlist_entry),
+	};
+	const char *dev = ifname;
+	char *tmp = NULL;
+	int rv;
+
+	*len = 0;
+
+	/* Keep the requested radio even if the only usable VIF spans several
+	 * radios. A direct netdev scan uses its entire mask. */
+	sl.ranges.radio_mask = nl80211_get_radio_mask(ifname);
+	if ((sl.ranges.radio_mask || !strncmp(ifname, "radio", 5)) &&
+	    !nl80211_is_ifname(ifname))
+	{
+		dev = nl80211_phy2ifname(ifname);
+		if (!dev)
+		{
+			tmp = nl80211_ifadd(ifname, sl.ranges.radio_mask);
+			if (!tmp)
+				return -1;
+
+			dev = tmp;
+		}
+
+		if (!sl.ranges.radio_mask)
+			sl.ranges.radio_mask = nl80211_get_vif_radio_mask(dev);
+	}
+
+	nl80211_get_radio_freq_ranges(dev, &sl.ranges);
+	rv = nl80211_scan_interface(dev, &sl);
+	if (tmp)
+		nl80211_ifdel(tmp);
+
+	if (!rv)
+		*len = sl.len * sizeof(*sl.e);
+
+	return rv;
 }
 
 struct nl80211_freqlist {
