@@ -823,25 +823,35 @@ nla_put_failure:
 	return NULL;
 }
 
-static int nl80211_get_vif_radio_mask_cb(struct nl_msg *msg, void *arg)
+struct nl80211_vif_info {
+	uint32_t radio_mask;
+	uint32_t iftype;
+	bool valid;
+};
+
+static int nl80211_get_vif_info_cb(struct nl_msg *msg, void *arg)
 {
-	uint32_t *mask = arg;
+	struct nl80211_vif_info *info = arg;
 	struct nlattr **tb = nl80211_parse(msg);
 
+	info->valid = true;
 	if (tb[NL80211_ATTR_VIF_RADIO_MASK])
-		*mask = nla_get_u32(tb[NL80211_ATTR_VIF_RADIO_MASK]);
+		info->radio_mask = nla_get_u32(tb[NL80211_ATTR_VIF_RADIO_MASK]);
+	if (tb[NL80211_ATTR_IFTYPE])
+		info->iftype = nla_get_u32(tb[NL80211_ATTR_IFTYPE]);
 
 	return NL_SKIP;
 }
 
-static uint32_t nl80211_get_vif_radio_mask(const char *ifname)
+static struct nl80211_vif_info nl80211_get_vif_info(const char *ifname)
 {
-	uint32_t mask = 0;
+	struct nl80211_vif_info info = { 0 };
 
-	nl80211_request(ifname, NL80211_CMD_GET_INTERFACE, 0,
-	                nl80211_get_vif_radio_mask_cb, &mask);
+	if (nl80211_request(ifname, NL80211_CMD_GET_INTERFACE, 0,
+	                    nl80211_get_vif_info_cb, &info))
+		return (struct nl80211_vif_info){ 0 };
 
-	return mask;
+	return info;
 }
 
 static uint32_t nl80211_get_radio_mask(const char *ifname)
@@ -849,7 +859,7 @@ static uint32_t nl80211_get_radio_mask(const char *ifname)
 	int radio;
 
 	if (nl80211_is_ifname(ifname))
-		return nl80211_get_vif_radio_mask(ifname);
+		return nl80211_get_vif_info(ifname).radio_mask;
 
 	if (nl80211_phy_idx_from_uci(ifname, &radio) >= 0 && radio >= 0)
 		return 1U << radio;
@@ -857,15 +867,42 @@ static uint32_t nl80211_get_radio_mask(const char *ifname)
 	return 0;
 }
 
+struct nl80211_vif_candidate {
+	int ifindex;
+	enum {
+		VIF_RADIO_UNSPECIFIED,
+		VIF_RADIO_SHARED,
+		VIF_RADIO_EXACT,
+	} match;
+	bool ap;
+	bool supplicant;
+};
+
+static bool nl80211_prefer_vif(const struct nl80211_vif_candidate *candidate,
+                               const struct nl80211_vif_candidate *best)
+{
+	if (!best->ifindex)
+		return true;
+	if (candidate->match != best->match)
+		return candidate->match > best->match;
+	if (candidate->ap != best->ap)
+		return candidate->ap;
+	if (candidate->supplicant != best->supplicant)
+		return !candidate->supplicant;
+
+	return candidate->ifindex < best->ifindex;
+}
+
 static char * nl80211_phy2ifname(const char *ifname)
 {
-	int ifidx = -1, cifidx, lmode = 1, clmode, phyidx, radio = -1, exact = 0;
+	struct nl80211_vif_candidate best = { 0 };
+	int phyidx, radio = -1;
+	bool checked_type = false;
 	char buffer[512];
 	static char nif[IFNAMSIZ] = { 0 };
 	DIR *d;
 	struct dirent *e;
 
-	/* Only accept phy name in the form of phy%d or radio%d */
 	if (!ifname)
 		return NULL;
 
@@ -881,7 +918,7 @@ static char * nl80211_phy2ifname(const char *ifname)
 	{
 		while ((e = readdir(d)) != NULL)
 		{
-			int cexact = 0;
+			struct nl80211_vif_candidate candidate = { 0 };
 
 			snprintf(buffer, sizeof(buffer),
 			         "/sys/class/net/%s/phy80211/index", e->d_name);
@@ -890,36 +927,49 @@ static char * nl80211_phy2ifname(const char *ifname)
 
 			snprintf(buffer, sizeof(buffer),
 			         "/sys/class/net/%s/ifindex", e->d_name);
-			cifidx = nl80211_readint(buffer);
-
-			if (cifidx < 0)
+			candidate.ifindex = nl80211_readint(buffer);
+			if (candidate.ifindex <= 0)
 				continue;
 
-			if (radio >= 0)
+			/* A single legacy VIF needs no extra netlink request. */
+			if (radio < 0 && best.ifindex && !checked_type)
 			{
-				uint32_t cmask = nl80211_get_vif_radio_mask(e->d_name);
-				uint32_t rbit = 1U << radio;
+				struct nl80211_vif_info first = nl80211_get_vif_info(nif);
 
-				if (cmask && !(cmask & rbit))
+				if (!first.valid)
+					best.ifindex = 0;
+				best.ap = first.iftype == NL80211_IFTYPE_AP;
+				checked_type = true;
+			}
+
+			if (radio >= 0 || checked_type)
+			{
+				struct nl80211_vif_info info = nl80211_get_vif_info(e->d_name);
+
+				if (!info.valid)
 					continue;
 
-				cexact = (cmask == rbit);
-				if (ifidx >= 0 && cexact < exact)
-					continue;
+				if (radio >= 0 && info.radio_mask)
+				{
+					uint32_t bit = 1U << radio;
+
+					if (!(info.radio_mask & bit))
+						continue;
+
+					candidate.match = info.radio_mask == bit ?
+					                  VIF_RADIO_EXACT : VIF_RADIO_SHARED;
+				}
+
+				candidate.ap = info.iftype == NL80211_IFTYPE_AP;
 			}
 
 			snprintf(buffer, sizeof(buffer),
 			         "/sys/class/net/%s/link_mode", e->d_name);
-			clmode = nl80211_readint(buffer);
+			candidate.supplicant = nl80211_readint(buffer) == 1;
 
-			/* prefer interfaces bound exclusively to the requested radio,
-			 * and non-supplicant-based devices */
-			if ((ifidx < 0) || (cexact > exact) ||
-			    (cifidx < ifidx) || ((lmode == 1) && (clmode != 1)))
+			if (nl80211_prefer_vif(&candidate, &best))
 			{
-				ifidx = cifidx;
-				lmode = clmode;
-				exact = cexact;
+				best = candidate;
 				strncpy(nif, e->d_name, sizeof(nif) - 1);
 				nif[sizeof(nif) - 1] = '\0';
 			}
@@ -928,7 +978,7 @@ static char * nl80211_phy2ifname(const char *ifname)
 		closedir(d);
 	}
 
-	return nif[0] ? nif : NULL;
+	return best.ifindex ? nif : NULL;
 }
 
 static int nl80211_get_mode_cb(struct nl_msg *msg, void *arg)
@@ -3498,7 +3548,7 @@ static int nl80211_get_scanlist(const char *ifname, char *buf, int *len)
 		}
 
 		if (!sl.ranges.radio_mask)
-			sl.ranges.radio_mask = nl80211_get_vif_radio_mask(dev);
+			sl.ranges.radio_mask = nl80211_get_vif_info(dev).radio_mask;
 	}
 
 	nl80211_get_radio_freq_ranges(dev, &sl.ranges);
