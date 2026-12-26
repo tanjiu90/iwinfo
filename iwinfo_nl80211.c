@@ -2806,10 +2806,9 @@ struct nl80211_scanlist {
 	struct nl80211_radio_ranges ranges;
 };
 
-static int nl80211_get_radio_freq_ranges_cb(struct nl_msg *msg, void *arg)
+static void nl80211_parse_radio_freq_ranges(struct nlattr *radios,
+                                            struct nl80211_radio_ranges *rr)
 {
-	struct nl80211_radio_ranges *rr = arg;
-	struct nlattr **attr = nl80211_parse(msg);
 	struct nlattr *r;
 	int rem;
 
@@ -2818,10 +2817,10 @@ static int nl80211_get_radio_freq_ranges_cb(struct nl_msg *msg, void *arg)
 		[NL80211_WIPHY_RADIO_FREQ_ATTR_END]   = { .type = NLA_U32 },
 	};
 
-	if (!attr[NL80211_ATTR_WIPHY_RADIOS])
-		return NL_SKIP;
+	if (!rr->radio_mask || !radios)
+		return;
 
-	nla_for_each_nested(r, attr[NL80211_ATTR_WIPHY_RADIOS], rem)
+	nla_for_each_nested(r, radios, rem)
 	{
 		struct nlattr *ra;
 		int ra_rem;
@@ -2879,7 +2878,7 @@ static int nl80211_get_radio_freq_ranges_cb(struct nl_msg *msg, void *arg)
 			if (rr->count >= ARRAY_SIZE(rr->ranges))
 			{
 				rr->overflow = true;
-				return NL_SKIP;
+				return;
 			}
 
 			rr->ranges[rr->count].start = start;
@@ -2887,7 +2886,13 @@ static int nl80211_get_radio_freq_ranges_cb(struct nl_msg *msg, void *arg)
 			rr->count++;
 		}
 	}
+}
 
+static int nl80211_get_radio_freq_ranges_cb(struct nl_msg *msg, void *arg)
+{
+	struct nlattr **attr = nl80211_parse(msg);
+
+	nl80211_parse_radio_freq_ranges(attr[NL80211_ATTR_WIPHY_RADIOS], arg);
 	return NL_SKIP;
 }
 
@@ -3498,11 +3503,17 @@ static int nl80211_get_scanlist(const char *ifname, char *buf, int *len)
 	return -1;
 }
 
+struct nl80211_freqlist {
+	struct iwinfo_freqlist_entry *entries;
+	size_t count;
+	struct nl80211_radio_ranges ranges;
+};
+
 static int nl80211_get_freqlist_cb(struct nl_msg *msg, void *arg)
 {
 	int bands_remain, freqs_remain;
 
-	struct nl80211_array_buf *arr = arg;
+	struct nl80211_freqlist *fl = arg;
 	struct iwinfo_freqlist_entry *e;
 
 	struct nlattr **attr = nl80211_parse(msg);
@@ -3510,8 +3521,7 @@ static int nl80211_get_freqlist_cb(struct nl_msg *msg, void *arg)
 	struct nlattr *freqs[NL80211_FREQUENCY_ATTR_MAX + 1];
 	struct nlattr *band, *freq;
 
-	e = arr->buf;
-	e += arr->count;
+	nl80211_parse_radio_freq_ranges(attr[NL80211_ATTR_WIPHY_RADIOS], &fl->ranges);
 
 	if (attr[NL80211_ATTR_WIPHY_BANDS]) {
 		nla_for_each_nested(band, attr[NL80211_ATTR_WIPHY_BANDS], bands_remain)
@@ -3529,7 +3539,12 @@ static int nl80211_get_freqlist_cb(struct nl_msg *msg, void *arg)
 					    freqs[NL80211_FREQUENCY_ATTR_DISABLED])
 						continue;
 
-					e->band = nl80211_get_band(band->nla_type);
+					if (fl->count >= IWINFO_BUFSIZE / sizeof(*e))
+						return NL_SKIP;
+
+					e = &fl->entries[fl->count++];
+					e->flags = 0;
+					e->band = nl80211_get_band(nla_type(band));
 					e->mhz = nla_get_u32(freqs[NL80211_FREQUENCY_ATTR_FREQ]);
 					e->channel = nl80211_freq2channel(e->mhz);
 
@@ -3555,9 +3570,6 @@ static int nl80211_get_freqlist_cb(struct nl_msg *msg, void *arg)
 
 					/* keep backwards compatibility */
 					e->restricted = (e->flags & IWINFO_FREQ_NO_IR) ? 1 : 0;
-
-					e++;
-					arr->count++;
 				}
 			}
 		}
@@ -3569,20 +3581,34 @@ static int nl80211_get_freqlist_cb(struct nl_msg *msg, void *arg)
 static int nl80211_get_freqlist(const char *ifname, char *buf, int *len)
 {
 	struct nl80211_msg_conveyor *cv;
-	struct nl80211_array_buf arr = { .buf = buf, .count = 0 };
+	struct iwinfo_freqlist_entry *entries = (struct iwinfo_freqlist_entry *)buf;
+	struct nl80211_freqlist fl = { .entries = entries };
 	uint32_t features = nl80211_get_protocol_features(ifname);
+	size_t i, count = 0;
 	int flags;
 
+	fl.ranges.radio_mask = nl80211_get_radio_mask(ifname);
 	flags = features & NL80211_PROTOCOL_FEATURE_SPLIT_WIPHY_DUMP ? NLM_F_DUMP : 0;
 	cv = nl80211_msg(ifname, NL80211_CMD_GET_WIPHY, flags);
 	if (!cv)
 		goto out;
 
 	NLA_PUT_FLAG(cv->msg, NL80211_ATTR_SPLIT_WIPHY_DUMP);
-	if (nl80211_send(cv, nl80211_get_freqlist_cb, &arr))
+	if (nl80211_send(cv, nl80211_get_freqlist_cb, &fl))
 		goto out;
 
-	*len = arr.count * sizeof(struct iwinfo_freqlist_entry);
+	/* A split wiphy dump can report the radio ranges after the bands. */
+	for (i = 0; i < fl.count; i++)
+	{
+		if (!nl80211_freq_in_ranges(&fl.ranges, entries[i].mhz))
+			continue;
+
+		if (count != i)
+			entries[count] = entries[i];
+		count++;
+	}
+
+	*len = count * sizeof(*entries);
 	return 0;
 
 nla_put_failure:
